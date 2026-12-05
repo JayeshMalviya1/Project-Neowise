@@ -69,9 +69,18 @@ class GroupedQueryAttention(nn.Module):
             k = k.repeat_interleave(self.num_key_value_groups, dim=1)
             v = v.repeat_interleave(self.num_key_value_groups, dim=1)
 
-        # Causal scaled dot-product attention (single-step decode with past_kv attends to all cached keys)
-        is_causal = (past_kv is None) and (seq_len > 1)
-        attn_output = F.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+        # Causal scaled dot-product attention (supports single-shot prefill, chunked prefill with past_kv, and 1-step decode)
+        if seq_len == 1:
+            attn_output = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+        elif past_kv is None:
+            attn_output = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        else:
+            causal_mask = torch.ones(
+                seq_len, k.shape[2], dtype=torch.bool, device=x.device
+            ).tril(diagonal=offset)
+            attn_output = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=causal_mask, is_causal=False
+            )
 
         # Transpose and project back to hidden dimension
         attn_output = attn_output.transpose(1, 2).contiguous().view(batch_size, seq_len, -1)

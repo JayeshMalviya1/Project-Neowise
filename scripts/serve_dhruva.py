@@ -102,13 +102,13 @@ def run_cli_mode(engine: DhruvaEngine, default_max_tokens: int = 256) -> None:
         print()
 
 
-def create_fastapi_app(engine: DhruvaEngine):
+def create_fastapi_app(engine: DhruvaEngine, index_dir: Optional[str] = None):
     """Creates and configures the FastAPI application with Chat, JSON & Similarity-Gated RAG routes."""
     from fastapi import FastAPI, HTTPException
     from fastapi.middleware.cors import CORSMiddleware
     from pydantic import BaseModel
 
-    from src.rag.pipeline import DhruvaRAGPipeline
+    from src.rag.pipeline import DEFAULT_INDEX_DIR, DhruvaRAGPipeline
 
     app = FastAPI(
         title="Northh Dhruva 500M Production API",
@@ -125,10 +125,11 @@ def create_fastapi_app(engine: DhruvaEngine):
     )
 
     rag_state: Dict[str, Optional[DhruvaRAGPipeline]] = {"pipeline": None}
+    resolved_index_dir = index_dir or str(DEFAULT_INDEX_DIR)
 
     def _get_rag() -> DhruvaRAGPipeline:
         if rag_state["pipeline"] is None:
-            rag_state["pipeline"] = DhruvaRAGPipeline(engine=engine)
+            rag_state["pipeline"] = DhruvaRAGPipeline(engine=engine, index_dir=resolved_index_dir)
         return rag_state["pipeline"]
 
     class GenerateRequest(BaseModel):
@@ -146,11 +147,13 @@ def create_fastapi_app(engine: DhruvaEngine):
 
     class RAGQueryRequest(BaseModel):
         question: str
-        top_k: int = 4
+        top_k: int = 2
         max_new_tokens: int = 256
         output_mode: str = "auto"
+        answer_mode: str = "extractive"
         temperature: float = 0.0
         similarity_threshold: float = 0.38
+        abstain_threshold: float = 0.48
 
     @app.get("/health")
     def health_check() -> Dict[str, Any]:
@@ -196,8 +199,10 @@ def create_fastapi_app(engine: DhruvaEngine):
             top_k=req.top_k,
             max_new_tokens=req.max_new_tokens,
             output_mode=req.output_mode,
+            answer_mode=req.answer_mode,
             temperature=req.temperature,
             similarity_threshold=req.similarity_threshold,
+            abstain_threshold=req.abstain_threshold,
         )
 
     return app

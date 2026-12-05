@@ -8,6 +8,7 @@ northh-dhruva/data/
 checkpoints_100m/
 *.zip
 release/
+data/rag_index/
 *.pt
 *.safetensors
 *.egg-info/

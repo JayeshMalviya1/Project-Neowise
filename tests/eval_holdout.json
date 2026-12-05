@@ -1,0 +1,92 @@
+[
+  {
+    "id": "Q01",
+    "question": "How many annual leave days and carry-forward days does ApexNova Technologies allow?",
+    "expected_doc": "hr_policy_2026.txt",
+    "expected_facts": ["24", "10"]
+  },
+  {
+    "id": "Q02",
+    "question": "How many weeks of paid maternity leave and paternity leave are provided at ApexNova Technologies?",
+    "expected_doc": "hr_policy_2026.txt",
+    "expected_facts": ["26", "4"]
+  },
+  {
+    "id": "Q03",
+    "question": "What are the remote work days per week and monthly home-internet reimbursement limit at ApexNova?",
+    "expected_doc": "hr_policy_2026.txt",
+    "expected_facts": ["3", "2,500"]
+  },
+  {
+    "id": "Q04",
+    "question": "What is the one-time ergonomic home-office setup allowance for new joiners at ApexNova?",
+    "expected_doc": "hr_policy_2026.txt",
+    "expected_facts": ["18,000"]
+  },
+  {
+    "id": "Q05",
+    "question": "What are the daily meal and Tier-1 metro hotel reimbursement limits for business travel at ApexNova?",
+    "expected_doc": "hr_policy_2026.txt",
+    "expected_facts": ["1,200", "6,500"]
+  },
+  {
+    "id": "Q06",
+    "question": "What is the annual Learning and Development (L&D) budget and certification bonus at ApexNova?",
+    "expected_doc": "hr_policy_2026.txt",
+    "expected_facts": ["45,000", "10,000"]
+  },
+  {
+    "id": "Q07",
+    "question": "What is the family floater group health insurance coverage amount at ApexNova Technologies?",
+    "expected_doc": "hr_policy_2026.txt",
+    "expected_facts": ["8,00,000"]
+  },
+  {
+    "id": "Q08",
+    "question": "What is the resignation notice period for confirmed employees and probationary staff at ApexNova?",
+    "expected_doc": "hr_policy_2026.txt",
+    "expected_facts": ["60-day", "15-day"]
+  },
+  {
+    "id": "Q09",
+    "question": "What are the standard payment terms, GST percentage, and monthly late payment fee on IndusPay Solutions invoices?",
+    "expected_doc": "billing_invoices_q2.txt",
+    "expected_facts": ["Net 30", "18%", "1.5%"]
+  },
+  {
+    "id": "Q10",
+    "question": "What early-payment discount does IndusPay Solutions offer for upfront annual settlement within 10 days?",
+    "expected_doc": "billing_invoices_q2.txt",
+    "expected_facts": ["4%"]
+  },
+  {
+    "id": "Q11",
+    "question": "Which bank branch, account number, and IFSC code should domestic wire remittances to IndusPay Solutions use?",
+    "expected_doc": "billing_invoices_q2.txt",
+    "expected_facts": ["50200084917264", "HDFC0000240"]
+  },
+  {
+    "id": "Q12",
+    "question": "What is the amount and settlement status of Invoice INV-4821 billed to ApexNova Technologies?",
+    "expected_doc": "billing_invoices_q2.txt",
+    "expected_facts": ["1,25,000", "Paid"]
+  },
+  {
+    "id": "Q13",
+    "question": "What is the invoice amount and overdue status for Invoice INV-4823 billed to Kiran HealthTech?",
+    "expected_doc": "billing_invoices_q2.txt",
+    "expected_facts": ["2,10,000", "Overdue"]
+  },
+  {
+    "id": "Q14",
+    "question": "What monthly payment gateway uptime does IndusPay Solutions guarantee and what is the SLA service credit?",
+    "expected_doc": "billing_invoices_q2.txt",
+    "expected_facts": ["99.95%", "10%"]
+  },
+  {
+    "id": "Q15",
+    "question": "What is the monthly rental fee for dedicated Thales Luna Hardware Security Modules (HSMs) and the annual renewal escalation cap?",
+    "expected_doc": "billing_invoices_q2.txt",
+    "expected_facts": ["35,000", "7%"]
+  }
+]

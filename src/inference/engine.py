@@ -15,14 +15,24 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
+
+# Lock OpenMP/MKL/oneDNN to 1 thread and SSE4.2 before importing torch to prevent laptop VRM/AVX2 power trips
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("DNNL_MAX_CPU_ISA", "SSE41")
+os.environ.setdefault("MKL_ENABLE_INSTRUCTIONS", "SSE4_2")
+os.environ.setdefault("ATEN_CPU_CAPABILITY", "default")
 
 import torch
 import torch.nn.functional as F
-from safetensors.torch import load_file
+from safetensors.torch import load as safetensors_load, load_file
 
-# Cap default CPU threads to 4 P-cores on laptops to prevent AVX2 thermal/power trip reboots
-_default_threads = int(os.environ.get("DHRUVA_NUM_THREADS", "4"))
+# Cap default CPU threads to 1 on laptops to prevent AVX2 thermal/power trip reboots
+_default_threads = int(os.environ.get("DHRUVA_NUM_THREADS", "1"))
 if torch.get_num_threads() > _default_threads:
     torch.set_num_threads(_default_threads)
 
@@ -34,6 +44,32 @@ if str(PROJECT_ROOT) not in sys.path:
 from configs.model_config import DhruvaConfig
 from src.models.dhruva_lm import DhruvaForCausalLM
 from src.tokenizer.byte_bpe import ByteBPETokenizer
+
+
+BRACE_CHARS = ("{", "}", "```", "`")
+
+
+def compute_brace_token_ids(tokenizer: ByteBPETokenizer) -> List[int]:
+    """Returns every vocab id whose decoded text contains '{', '}' or '```'.
+
+    Special tokens (pad/bos/eos/unk) decode to "" and are never included, so EOS
+    always stays available to terminate generation.
+    """
+    special_ids = {
+        tokenizer.pad_token_id,
+        tokenizer.bos_token_id,
+        tokenizer.eos_token_id,
+        tokenizer.unk_token_id,
+    }
+    banned: List[int] = []
+    for tid in range(tokenizer.vocab_size):
+        if tid in special_ids:
+            continue
+        decoded = tokenizer.decode([tid])
+        if any(ch in decoded for ch in BRACE_CHARS):
+            banned.append(tid)
+    assert tokenizer.eos_token_id not in banned, "EOS must never be in the brace mask"
+    return banned
 
 
 def _select_default_device() -> str:
@@ -95,13 +131,18 @@ class DhruvaEngine:
         filtered_cfg["max_seq_len"] = context_window
         self.config = DhruvaConfig(**filtered_cfg)
 
-        # 2. Load Tokenizer
+        # 2. Load Tokenizer & precompute the brace/code-fence banned set (once, at load time)
         self.tokenizer = ByteBPETokenizer()
         self.tokenizer.load(str(self.release_dir))
+        self._brace_token_ids: List[int] = compute_brace_token_ids(self.tokenizer)
 
         # 3. Load Model Weights (Safetensors for bf16, dhruva_500m_int8.pt for int8)
         chosen_fmt = "int8" if self.quant == "int8" else "safetensors"
         self.model = self._load_model(prefer_format=chosen_fmt)
+
+        # Move the banned-id tensor to the logits device once (int8 always executes on CPU)
+        exec_device = "cpu" if self.loaded_format == "int8" else self.device
+        self._brace_mask = torch.tensor(self._brace_token_ids, dtype=torch.long, device=exec_device)
 
     @staticmethod
     def _resolve_release_dir(release_dir: str) -> Path:
@@ -140,49 +181,83 @@ class DhruvaEngine:
                     "fbgemm" if "fbgemm" in supported_engines else supported_engines[0]
                 )
 
-            ckpt = torch.load(str(int8_path), map_location="cpu", weights_only=False, mmap=True)
+            with open(int8_path, "rb") as f_int8:
+                ckpt = torch.load(f_int8, map_location="cpu", weights_only=False)
             if isinstance(ckpt, dict) and "quantized_engine" in ckpt:
                 eng = ckpt["quantized_engine"]
                 if eng in supported_engines:
                     torch.backends.quantized.engine = eng
 
-            base_model = DhruvaForCausalLM(self.config, init_weights=False)
-            base_model.eval()
-            q_model = torch.ao.quantization.quantize_dynamic(
-                base_model, {torch.nn.Linear}, dtype=torch.qint8
+            with torch.device("meta"):
+                q_model = DhruvaForCausalLM(self.config, init_weights=False)
+            _replace_meta_modules_for_int8(q_model)
+            cpu_rope = RotaryEmbedding(
+                dim=self.config.head_dim,
+                max_seq_len=self.config.max_seq_len,
+                theta=self.config.rope_theta,
             )
+            q_model.rope = cpu_rope
+            for layer in q_model.layers:
+                layer.attention.rope = cpu_rope
+
             sd = ckpt.get("model_state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
             q_model.load_state_dict(sd, strict=False)
 
-            # Reconstruct tied token embeddings from quantized lm_head if omitted on disk
-            if "tok_embeddings.weight" not in sd and hasattr(q_model.lm_head, "weight"):
+            if "tok_embeddings.weight" in sd:
+                q_model.tok_embeddings.weight.data.copy_(sd["tok_embeddings.weight"].float())
+            elif hasattr(q_model.lm_head, "weight"):
                 q_model.tok_embeddings.weight.data.copy_(q_model.lm_head.weight().dequantize())
 
             del sd, ckpt
             gc.collect()
             q_model.eval()
             self.loaded_format = "int8"
+            self.loaded_weights_path = str(int8_path)
+            print(
+                f"[DhruvaEngine] Loaded weights: {int8_path} "
+                f"(format=int8, engine={torch.backends.quantized.engine})",
+                file=sys.stderr,
+            )
             return q_model
 
-        # Load from model.safetensors (zero-copy mmap via safetensors)
-        model = DhruvaForCausalLM(self.config, init_weights=False)
+        # Load from model.safetensors using meta device + assign=True to avoid 2 GB duplicate allocation
+        with torch.device("meta"):
+            model = DhruvaForCausalLM(self.config, init_weights=False)
         sd = load_file(str(safetensors_path), device="cpu")
-        model.load_state_dict(sd, strict=False)
+        if self.device == "cpu":
+            for k in list(sd.keys()):
+                sd[k] = sd[k].to(dtype=torch.float32)
+                time.sleep(0.001)
+        model.load_state_dict(sd, strict=False, assign=True)
         del sd
         gc.collect()
+
         if self.config.tie_word_embeddings:
             model.lm_head.weight = model.tok_embeddings.weight
+
+        cpu_rope = RotaryEmbedding(
+            dim=self.config.head_dim,
+            max_seq_len=self.config.max_seq_len,
+            theta=self.config.rope_theta,
+        )
+        model.rope = cpu_rope
+        for layer in model.layers:
+            layer.attention.rope = cpu_rope
 
         if self.device == "cuda":
             dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
             model.to(device=self.device, dtype=dtype)
         elif self.device == "mps":
             model.to(device=self.device, dtype=torch.float16)
-        else:
-            model.to(device="cpu", dtype=torch.float32)
 
         model.eval()
         self.loaded_format = "safetensors"
+        self.loaded_weights_path = str(safetensors_path)
+        print(
+            f"[DhruvaEngine] Loaded weights: {safetensors_path} "
+            f"(format=safetensors, device={self.device})",
+            file=sys.stderr,
+        )
         return model
 
     @staticmethod
@@ -222,6 +297,26 @@ class DhruvaEngine:
         logits[:, unique_ids] = score
         return logits
 
+    @staticmethod
+    def _apply_ngram_repeat_guard(
+        logits: torch.Tensor,
+        generated_ids: List[int],
+        ngram_size: int = 4,
+    ) -> torch.Tensor:
+        """Blocks tokens that would complete an already-seen n-gram loop."""
+        if ngram_size < 2 or len(generated_ids) < ngram_size:
+            return logits
+        prefix = tuple(generated_ids[-(ngram_size - 1) :])
+        banned = set()
+        for i in range(len(generated_ids) - ngram_size + 1):
+            if tuple(generated_ids[i : i + ngram_size - 1]) == prefix:
+                banned.add(generated_ids[i + ngram_size - 1])
+        if banned:
+            logits = logits.clone()
+            ban_idx = torch.tensor(list(banned), dtype=torch.long, device=logits.device)
+            logits[:, ban_idx] = -float("inf")
+        return logits
+
     def generate(
         self,
         prompt: str,
@@ -231,8 +326,12 @@ class DhruvaEngine:
         temperature: float = 0.0,
         top_p: float = 0.9,
         top_k: int = 40,
+        allow_json: bool = True,
+        no_repeat_ngram_size: int = 4,
+        apply_brace_mask: bool = True,
     ) -> Dict[str, Any]:
-        """Runs Stage 3/4 inference with Auto-Mode Repetition Penalty and Structured Output Parsing."""
+        """Runs Stage 3/4 inference with repetition penalty floor, n-gram guard, and (when
+        `allow_json=False` and `apply_brace_mask=True`) a brace/code-fence logit mask applied on every decoding step."""
         t0 = time.perf_counter()
 
         formatted_prompt = self.format_prompt(
@@ -246,12 +345,28 @@ class DhruvaEngine:
         x = torch.tensor([input_ids], dtype=torch.long, device=exec_device)
 
         generated_ids: List[int] = []
-        repetition_penalty: float = 1.0
+        repetition_penalty: float = 1.15
         eos_id = self.tokenizer.eos_token_id
         past_key_values = None
         curr_input = x
 
         with torch.no_grad():
+            # On CPU, prefill long prompts in 16-token slices to eliminate large GEMM current spikes
+            if exec_device == "cpu" and curr_input.shape[1] > 16:
+                seq_total = curr_input.shape[1]
+                pos = 0
+                while pos + 16 < seq_total:
+                    slice_in = curr_input[:, pos : pos + 16]
+                    out_prefill = self.model(
+                        slice_in,
+                        past_key_values=past_key_values,
+                        use_cache=True,
+                    )
+                    past_key_values = out_prefill.get("past_key_values", None)
+                    pos += 16
+                    time.sleep(0.015)
+                curr_input = curr_input[:, pos:]
+
             for step_idx in range(max_new_tokens):
                 out = self.model(
                     curr_input,
@@ -261,9 +376,18 @@ class DhruvaEngine:
                 logits = out["logits"][:, -1, :]
                 past_key_values = out.get("past_key_values", None)
 
-                # Apply repetition penalty after inspecting the first generated token
-                if step_idx > 0 and repetition_penalty != 1.0:
-                    logits = self._apply_repetition_penalty(logits, generated_ids, repetition_penalty)
+                # Apply repetition penalty floor (>= 1.08 for JSON, 1.15 for prose) and n-gram repeat guard
+                if step_idx > 0:
+                    if repetition_penalty > 1.0:
+                        logits = self._apply_repetition_penalty(logits, generated_ids, repetition_penalty)
+                    if no_repeat_ngram_size >= 2:
+                        logits = self._apply_ngram_repeat_guard(logits, generated_ids, no_repeat_ngram_size)
+
+                # Plain-text mode: ban '{', '}' and '```' tokens on EVERY step. Applied last, right
+                # before argmax/sampling, so nothing above can re-enable a banned token.
+                if not allow_json and apply_brace_mask and self._brace_mask.numel() > 0:
+                    logits = logits.clone()
+                    logits[..., self._brace_mask] = -float("inf")
 
                 # Sample or Greedy Argmax
                 if temperature <= 0.0 or temperature < 1e-5:
@@ -291,12 +415,14 @@ class DhruvaEngine:
 
                 generated_ids.append(tok_id)
                 curr_input = next_id
+                if exec_device == "cpu":
+                    time.sleep(0.01)
 
-                # Auto-Mode Repetition Penalty detection on the very first token
+                # Auto-Mode Repetition Penalty detection on the very first token (>= 1.08 JSON, 1.15 prose)
                 if step_idx == 0:
                     first_token_text = self.tokenizer.decode(generated_ids).lstrip()
                     if first_token_text.startswith("{"):
-                        repetition_penalty = 1.0
+                        repetition_penalty = 1.08
                     else:
                         repetition_penalty = 1.15
 
@@ -307,13 +433,13 @@ class DhruvaEngine:
 
         # Structured Output Parser
         if raw_text.startswith("{"):
-            parsed = self._try_parse_json(raw_text)
+            parsed, repaired_raw = self._try_parse_json(raw_text)
             if isinstance(parsed, dict):
                 return {
                     "format": "structured_json",
                     "ui_component": parsed.get("type", "json"),
                     "data": parsed,
-                    "raw": raw_text,
+                    "raw": repaired_raw,
                     "tokens_generated": token_count,
                     "latency_ms": latency_ms,
                 }
@@ -328,15 +454,35 @@ class DhruvaEngine:
         }
 
     @staticmethod
-    def _try_parse_json(raw_text: str) -> Optional[Dict[str, Any]]:
-        """Parses JSON string with fallback extraction up to last closing brace."""
+    def _try_parse_json(raw_text: str) -> Tuple[Optional[Dict[str, Any]], str]:
+        """Parses JSON string with fallback extraction/repair for truncated output."""
         try:
-            return json.loads(raw_text, strict=False)
+            obj = json.loads(raw_text, strict=False)
+            if isinstance(obj, dict):
+                return obj, json.dumps(obj, ensure_ascii=False)
         except json.JSONDecodeError:
-            last_brace = raw_text.rfind("}")
-            if last_brace != -1:
+            pass
+
+        last_brace = raw_text.rfind("}")
+        if last_brace != -1:
+            candidate = raw_text[: last_brace + 1]
+            try:
+                obj = json.loads(candidate, strict=False)
+                if isinstance(obj, dict):
+                    return obj, json.dumps(obj, ensure_ascii=False)
+            except json.JSONDecodeError:
+                pass
+
+        # Attempt lightweight bracket/quote closure if generation truncated at max_new_tokens
+        lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+        while len(lines) > 1:
+            lines.pop()
+            prefix = "\n".join(lines).rstrip(", ")
+            for suffix in ("}", "]}", '"]}', "]]}", '"]]}', '""}'):
                 try:
-                    return json.loads(raw_text[: last_brace + 1], strict=False)
+                    obj = json.loads(prefix + suffix, strict=False)
+                    if isinstance(obj, dict):
+                        return obj, json.dumps(obj, ensure_ascii=False)
                 except json.JSONDecodeError:
-                    return None
-            return None
+                    continue
+        return None, raw_text
